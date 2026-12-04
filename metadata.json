@@ -1,0 +1,8 @@
+{
+  "name": "FAVELA INDUSTRIES FILM FINDER",
+  "description": "Intelligente Folien- und RAL-Suche sowie herstellerübergreifender Farbvergleich für Fahrzeugfolierer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
