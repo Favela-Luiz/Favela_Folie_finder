@@ -97,17 +97,17 @@ export function ManufacturersView({ onSearchQuery }: ManufacturersViewProps) {
         </div>
       </section>
 
-      {/* 4 Fixed Shop Sources */}
-      <section aria-label="Feste externe Shop-Recherchequellen">
+      {/* 4 Fixed Shop Sources + Direct Official Manufacturer Catalogs */}
+      <section aria-label="Feste externe Shop- und Katalog-Recherchequellen">
         <h2 className="font-display text-lg font-semibold text-white">
-          Feste externe Shop-Quellen ({FIXED_SHOPS.length})
+          Feste externe Shop- &amp; Katalogquellen ({FIXED_SHOPS.length + 1})
         </h2>
         <p className="mt-1 text-sm text-[#9CA3AF]">
-          Bei jeder Live-Abfrage prüft das System diese vier Fachhändler unter Einhaltung der
-          jeweiligen robots.txt und Nutzungsbedingungen sowie ergänzend über die öffentliche
-          Web-Suchschnittstelle.
+          Bei jeder Live-Abfrage prüft das System diese vier Fachhändler sowie den offiziellen
+          KPMF-Produktkatalog unter Einhaltung der jeweiligen robots.txt und Nutzungsbedingungen
+          ergänzend zur öffentlichen Web-Suchschnittstelle.
         </p>
-        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           {FIXED_SHOPS.map((shop, idx) => (
             <a
               key={shop.id}
@@ -119,7 +119,7 @@ export function ManufacturersView({ onSearchQuery }: ManufacturersViewProps) {
               <div>
                 <div className="flex items-center justify-between">
                   <span className="font-mono text-xs text-[#60A5FA]">
-                    Quelle 0{idx + 1}
+                    Shop 0{idx + 1}
                   </span>
                   <ExternalLink className="h-3.5 w-3.5 text-[#9CA3AF] group-hover:text-white" />
                 </div>
@@ -132,6 +132,28 @@ export function ManufacturersView({ onSearchQuery }: ManufacturersViewProps) {
               </p>
             </a>
           ))}
+
+          <a
+            href="https://www.kpmf.com/products/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="group flex flex-col justify-between rounded-lg border border-[#E11D48]/35 bg-[#13151A] p-4 transition-colors hover:border-[#E11D48]/80"
+          >
+            <div>
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-xs text-[#FDA4AF]">
+                  Hersteller-Katalog
+                </span>
+                <ExternalLink className="h-3.5 w-3.5 text-[#9CA3AF] group-hover:text-white" />
+              </div>
+              <p className="mt-2 font-display text-base font-bold text-white">
+                KPMF Products
+              </p>
+            </div>
+            <p className="mt-3 truncate font-mono text-[11px] text-[#9CA3AF]">
+              https://www.kpmf.com/products/
+            </p>
+          </a>
         </div>
       </section>
     </div>

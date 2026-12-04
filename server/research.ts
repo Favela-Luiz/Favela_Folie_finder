@@ -8,6 +8,7 @@ import {
   MANUFACTURERS,
 } from '../src/shared/manufacturers.ts';
 import { parseRalQuery } from '../src/shared/ralData.ts';
+import { queryKpmfOfficialByRal, queryKpmfOfficialCatalog } from './kpmfSource.ts';
 import type {
   FilmProduct,
   FilmSourceReference,
@@ -19,6 +20,68 @@ import type {
   SimilarityTier,
   TrustLevel,
 } from '../src/shared/types.ts';
+
+/**
+ * Führt offizielle Herstellerprodukte (z. B. direkt aus kpmf.com/products/) mit
+ * Suchschnittstellen-Ergebnissen zusammen. Offizielle Herstellerangaben haben Vorrang.
+ */
+function mergeOfficialProducts(
+  officialProducts: FilmProduct[],
+  webProducts: FilmProduct[]
+): FilmProduct[] {
+  if (officialProducts.length === 0) return webProducts;
+
+  const merged: FilmProduct[] = [];
+  const consumedWebIds = new Set<string>();
+
+  for (const off of officialProducts) {
+    const offCode = (off.colorCode || '').toLowerCase().replace(/[\s\-_]+/g, '');
+    const matchingWeb = webProducts.find((w) => {
+      if (w.brand.toLowerCase() !== off.brand.toLowerCase()) return false;
+      const wCode = (w.colorCode || '').toLowerCase().replace(/[\s\-_]+/g, '');
+      return Boolean(offCode && wCode && (offCode === wCode || wCode.includes(offCode)));
+    });
+
+    if (matchingWeb) {
+      consumedWebIds.add(matchingWeb.id);
+      const combinedSources = [...off.sources];
+      for (const s of matchingWeb.sources) {
+        if (!combinedSources.some((existing) => existing.url === s.url)) {
+          combinedSources.push(s);
+        }
+      }
+      merged.push({
+        ...matchingWeb,
+        ...off,
+        // Ergänze fehlende technische Felder, falls Händler/Datenblatt zusätzliche Werte liefert
+        airChannelTech: off.airChannelTech || matchingWeb.airChannelTech,
+        adhesiveType: off.adhesiveType || matchingWeb.adhesiveType,
+        adhesiveColor: off.adhesiveColor || matchingWeb.adhesiveColor,
+        temperatureResistance: off.temperatureResistance || matchingWeb.temperatureResistance,
+        applicationTemp: off.applicationTemp || matchingWeb.applicationTemp,
+        minApplicationTemp: off.minApplicationTemp || matchingWeb.minApplicationTemp,
+        suitableSubstrates: off.suitableSubstrates || matchingWeb.suitableSubstrates,
+        datasheetUrl: off.datasheetUrl || matchingWeb.datasheetUrl,
+        previewHex: off.previewHex || matchingWeb.previewHex,
+        previewHexTrust: off.previewHex ? off.previewHexTrust : matchingWeb.previewHexTrust,
+        imageUrl: off.imageUrl || matchingWeb.imageUrl,
+        applications:
+          off.applications.length > 0 ? off.applications : matchingWeb.applications,
+        sources: combinedSources,
+      });
+    } else {
+      merged.push(off);
+    }
+  }
+
+  for (const w of webProducts) {
+    if (!consumedWebIds.has(w.id)) {
+      merged.push(w);
+    }
+  }
+
+  return merged;
+}
 
 const USER_AGENT_SHOP =
   'Mozilla/5.0 (compatible; FavelaIndustries-FilmFinder/1.0; +https://favela-industries.local)';
@@ -690,11 +753,14 @@ export async function performFilmSearch(rawQuery: string): Promise<SearchRespons
   const normalizedVariants = buildSearchVariants(query);
   const detectedHints = detectQueryHints(query);
 
-  // Parallele Direktabfrage der 4 festen Shops (unter Beachtung von robots.txt)
-  const shopResults = await Promise.all(
-    FIXED_SHOPS.map((shop) => querySingleShop(shop, normalizedVariants[0] || query))
-  );
-  const sourceLogs: ResearchSourceLog[] = shopResults.map((r) => r.log);
+  // Parallele Direktabfrage der 4 festen Shops + offizieller KPMF-Produktkatalog (kpmf.com/products/)
+  const [shopResults, kpmfResult] = await Promise.all([
+    Promise.all(
+      FIXED_SHOPS.map((shop) => querySingleShop(shop, normalizedVariants[0] || query))
+    ),
+    queryKpmfOfficialCatalog(query, normalizedVariants, checkedAt),
+  ]);
+  const sourceLogs: ResearchSourceLog[] = [...shopResults.map((r) => r.log), kpmfResult.log];
   const directHits = shopResults.flatMap((r) => r.hits);
 
   const ai = getGeminiClient();
@@ -703,7 +769,7 @@ export async function performFilmSearch(rawQuery: string): Promise<SearchRespons
       query,
       normalizedVariants,
       detectedHints,
-      products: [],
+      products: kpmfResult.products,
       sourceLogs: [
         ...sourceLogs,
         {
@@ -722,14 +788,31 @@ export async function performFilmSearch(rawQuery: string): Promise<SearchRespons
       warnings: [
         'Die öffentliche Web-Suchschnittstelle steht aktuell ohne API-Schlüssel nicht zur Verfügung.',
       ],
-      error: 'GEMINI_API_KEY fehlt auf dem Server.',
+      error: kpmfResult.products.length > 0 ? undefined : 'GEMINI_API_KEY fehlt auf dem Server.',
     };
   }
 
+  const kpmfContext =
+    kpmfResult.products.length > 0
+      ? `\nBereits direkt aus dem offiziellen KPMF-Herstellerkatalog (https://www.kpmf.com/products/) geladene Produkte:\n${JSON.stringify(
+          kpmfResult.products.map((p) => ({
+            productName: p.productName,
+            colorCode: p.colorCode,
+            thickness: p.thickness,
+            filmType: p.filmType,
+            durability: p.outdoorDurability,
+            url: p.primaryUrl,
+          })),
+          null,
+          2
+        )}`
+      : '';
+
   const directHitsContext =
-    directHits.length > 0
+    (directHits.length > 0
       ? `\nBereits direkt aus den Shops gefundene Treffer (mit verifizieren und anreichern):\n${JSON.stringify(directHits, null, 2)}`
-      : '\nDie direkte HTML-Abfrage der Shop-Suchseiten lieferte keine direkt lesbaren Produktkarten oder war durch Bot-Schutz/robots.txt eingeschränkt. Recherchiere daher gezielt über die Google-Suche auf diesen Domains und den offiziellen Herstellerseiten.';
+      : '\nDie direkte HTML-Abfrage der Shop-Suchseiten lieferte keine direkt lesbaren Produktkarten oder war durch Bot-Schutz/robots.txt eingeschränkt. Recherchiere daher gezielt über die Google-Suche auf diesen Domains und den offiziellen Herstellerseiten.') +
+    kpmfContext;
 
   const prompt = `
 Du bist ein technischer Recherche-Assistent für das Fahrzeugfolier-Unternehmen FAVELA INDUSTRIES.
@@ -743,7 +826,7 @@ Zu berücksichtigende Hersteller/Marken:
 ${MANUFACTURER_LIST_TEXT}
 
 Priorisierte Online-Shops & offizielle Herstellerquellen:
-${SHOP_LIST_TEXT} sowie die offiziellen Hersteller-Webseiten und technische Datenblätter.
+${SHOP_LIST_TEXT}, https://www.kpmf.com/products/ (offizieller KPMF-Produktkatalog) sowie die offiziellen Hersteller-Webseiten und technische Datenblätter.
 ${directHitsContext}
 
 STRENGE REGELN:
@@ -776,12 +859,12 @@ ${JSON_SCHEMA_GUIDANCE}
     };
 
     const rawProducts = Array.isArray(parsed.products) ? parsed.products : [];
-    const products = rawProducts
+    const webProducts = rawProducts
       .map((item, idx) => sanitizeProduct(item, idx, groundingUrls, checkedAt))
       .filter((p): p is FilmProduct => p !== null);
 
     // Ergänze Bild-URLs aus directHits falls passend
-    for (const prod of products) {
+    for (const prod of webProducts) {
       if (!prod.imageUrl) {
         const hit = directHits.find(
           (h) =>
@@ -794,17 +877,19 @@ ${JSON_SCHEMA_GUIDANCE}
       }
     }
 
+    const products = mergeOfficialProducts(kpmfResult.products, webProducts);
+
     sourceLogs.push({
       id: 'gemini-grounding',
       name: 'Öffentliche Suchschnittstelle (Google Search Grounding: Shops & Hersteller)',
       url: 'https://www.google.com',
       kind: 'suchdienst',
-      status: products.length > 0 ? 'suchschnittstelle' : 'keine_treffer',
+      status: webProducts.length > 0 ? 'suchschnittstelle' : 'keine_treffer',
       message:
-        products.length > 0
-          ? `${products.length} Produkte über ${groundingUrls.length} verifizierte Webquellen recherchiert.`
-          : 'Suchschnittstelle abgefragt, keine passenden Folientreffer in den gefundenen Quellen.',
-      resultCount: products.length,
+        webProducts.length > 0
+          ? `${webProducts.length} Produkte über ${groundingUrls.length} verifizierte Webquellen recherchiert.`
+          : 'Suchschnittstelle abgefragt, keine zusätzlichen Folientreffer in den Webquellen.',
+      resultCount: webProducts.length,
       checkedAt,
     });
 
@@ -837,13 +922,16 @@ ${JSON_SCHEMA_GUIDANCE}
       query,
       normalizedVariants,
       detectedHints,
-      products: [],
+      products: kpmfResult.products,
       sourceLogs,
       checkedAt,
       warnings: ['Externe Web-Suchschnittstelle konnte Anfrage nicht abschließen.'],
-      error: isRateLimit
-        ? 'API-Limit erreicht. Bitte kurz warten und erneut suchen.'
-        : 'Suchdienst aktuell nicht erreichbar.',
+      error:
+        kpmfResult.products.length > 0
+          ? undefined
+          : isRateLimit
+          ? 'API-Limit erreicht. Bitte kurz warten und erneut suchen.'
+          : 'Suchdienst aktuell nicht erreichbar.',
     };
   }
 }
@@ -856,12 +944,15 @@ export async function performRalSearch(rawRalQuery: string): Promise<SearchRespo
   const query = rawRalQuery.trim();
   const ralRef: RalReferenceColor | null = parseRalQuery(query);
 
-  const shopResults = await Promise.all(
-    FIXED_SHOPS.map((shop) =>
-      querySingleShop(shop, ralRef ? ralRef.code : query)
-    )
-  );
-  const sourceLogs: ResearchSourceLog[] = shopResults.map((r) => r.log);
+  const [shopResults, kpmfRalResult] = await Promise.all([
+    Promise.all(
+      FIXED_SHOPS.map((shop) =>
+        querySingleShop(shop, ralRef ? ralRef.code : query)
+      )
+    ),
+    queryKpmfOfficialByRal(ralRef, query, checkedAt),
+  ]);
+  const sourceLogs: ResearchSourceLog[] = [...shopResults.map((r) => r.log), kpmfRalResult.log];
 
   const ai = getGeminiClient();
   if (!ai) {
@@ -869,7 +960,7 @@ export async function performRalSearch(rawRalQuery: string): Promise<SearchRespo
       query,
       normalizedVariants: ralRef ? [ralRef.code, ralRef.numericCode, ralRef.nameDe] : [query],
       detectedHints: ralRef ? [`${ralRef.code} – ${ralRef.nameDe} (${ralRef.system})`] : [],
-      products: [],
+      products: kpmfRalResult.products,
       sourceLogs: [
         ...sourceLogs,
         {
@@ -886,7 +977,7 @@ export async function performRalSearch(rawRalQuery: string): Promise<SearchRespo
       checkedAt,
       ralReference: ralRef,
       warnings: ['GEMINI_API_KEY fehlt auf dem Server.'],
-      error: 'GEMINI_API_KEY fehlt auf dem Server.',
+      error: kpmfRalResult.products.length > 0 ? undefined : 'GEMINI_API_KEY fehlt auf dem Server.',
     };
   }
 
@@ -904,7 +995,7 @@ Zu berücksichtigende Hersteller/Marken:
 ${MANUFACTURER_LIST_TEXT}
 
 Zu durchsuchende Shops & Herstellerquellen:
-${SHOP_LIST_TEXT} sowie offizielle RAL-zu-Folien-Vergleichslisten und Car-Wrap-Kataloge der Hersteller (z. B. ORACAL 970/751, HEXIS HX20000/HX30000, Avery Dennison SW900, 3M 2080, KPMF K75400/K75500, Arlon, Mactac TF900, ImagePerfect, APA JP Wrap, STEK DYNO, TeckWrap, PWF, Bruxafol, KKvinyl, Brawix, TwentyWraps).
+${SHOP_LIST_TEXT}, https://www.kpmf.com/products/ (offizieller KPMF-Produktkatalog inkl. RAL-Referenzen) sowie offizielle RAL-zu-Folien-Vergleichslisten und Car-Wrap-Kataloge der Hersteller (z. B. ORACAL 970/751, HEXIS HX20000/HX30000, Avery Dennison SW900, 3M 2080, KPMF K75400/K75500, Arlon, Mactac TF900, ImagePerfect, APA JP Wrap, STEK DYNO, TeckWrap, PWF, Bruxafol, KKvinyl, Brawix, TwentyWraps).
 
 STRENGE WISSENSCHAFTLICHE REGELN FÜR DEN FARBVERGLEICH:
 1. Liefere 6 bis 10 reale, existierende Fahrzeugfolien verschiedener Hersteller, falls verfügbar. Priorisiere echte Car-Wrap- und KFZ-Folien vor reinen Architektur-/Fassadenfolien.
@@ -961,6 +1052,8 @@ ${JSON_SCHEMA_GUIDANCE}
       products.push(sanitized);
     }
 
+    const mergedRalProducts = mergeOfficialProducts(kpmfRalResult.products, products);
+
     // Sortierung nach Ähnlichkeitstier und ggf. Delta E 2000
     const tierOrder: Record<SimilarityTier, number> = {
       'Sehr hohe Ähnlichkeit': 1,
@@ -968,7 +1061,7 @@ ${JSON_SCHEMA_GUIDANCE}
       'Mittlere Ähnlichkeit': 3,
       'Geringe Ähnlichkeit': 4,
     };
-    products.sort((a, b) => {
+    mergedRalProducts.sort((a, b) => {
       const tierDiff =
         (tierOrder[a.ralSimilarityTier ?? 'Mittlere Ähnlichkeit'] ?? 3) -
         (tierOrder[b.ralSimilarityTier ?? 'Mittlere Ähnlichkeit'] ?? 3);
@@ -996,7 +1089,7 @@ ${JSON_SCHEMA_GUIDANCE}
       query,
       normalizedVariants: ralRef ? [ralRef.code, ralRef.numericCode, ralRef.nameDe] : [query],
       detectedHints: ralRef ? [`${ralRef.code} – ${ralRef.nameDe} (${ralRef.system})`] : [],
-      products,
+      products: mergedRalProducts,
       sourceLogs,
       checkedAt,
       ralReference: ralRef,
@@ -1020,12 +1113,17 @@ ${JSON_SCHEMA_GUIDANCE}
       query,
       normalizedVariants: [query],
       detectedHints: [],
-      products: [],
+      products: kpmfRalResult.products,
       sourceLogs,
       checkedAt,
       ralReference: ralRef,
       warnings: ['RAL-Recherche konnte nicht abgeschlossen werden.'],
-      error: isRateLimit ? 'API-Limit erreicht.' : 'Suchdienst nicht erreichbar.',
+      error:
+        kpmfRalResult.products.length > 0
+          ? undefined
+          : isRateLimit
+          ? 'API-Limit erreicht.'
+          : 'Suchdienst nicht erreichbar.',
     };
   }
 }
@@ -1081,7 +1179,7 @@ Ausgangsfolie:
 
 Suche Alternativen bei anderen Herstellern aus dieser Liste:
 ${MANUFACTURER_LIST_TEXT}
-sowie in den Shops ${SHOP_LIST_TEXT}.
+sowie in den Shops ${SHOP_LIST_TEXT} und dem offiziellen KPMF-Produktkatalog https://www.kpmf.com/products/.
 
 STRENGE REGELN:
 1. Liefere 3 bis 6 reale, existierende Alternativfolien anderer Hersteller (schließe ${sourceFilm.brand} selbst als Duplikat aus, außer eine völlig andere Serie).

@@ -6,7 +6,7 @@ Intelligente Folien- und RAL-Suche sowie herstellerübergreifender Farbvergleich
 
 - **Keine Produktdatenbank & Keine Datenspeicherung:** Alle Suchanfragen, RAL-Abgleiche und Vergleichslisten (bis zu 4 Folien) werden ausschließlich flüchtig im Arbeitsspeicher gehalten. Beim Neuladen der Seite werden sämtliche temporären Daten gelöscht.
 - **Keine Uploads & Keine Downloads:** Keine Dateiablage, kein CSV-/Excel-/PDF-Export. Technische Datenblätter werden direkt zur Originalquelle verlinkt.
-- **Echte Live-Recherche:** Kombiniert direkte, `robots.txt`-konforme Abfragen auf den 4 Shop-Quellen (`sign-wrap.de`, `folienlager.com`, `groener-schulze.com`, `foliencenter24.com`) mit Google Search Grounding über das serverseitige `@google/genai` SDK (`gemini-4-hydrogen`).
+- **Echte Live-Recherche:** Kombiniert direkte, `robots.txt`-konforme Abfragen auf den 4 Shop-Quellen (`sign-wrap.de`, `folienlager.com`, `groener-schulze.com`, `foliencenter24.com`) sowie dem offiziellen KPMF-Produktkatalog (`https://www.kpmf.com/products/`) mit Google Search Grounding über das serverseitige `@google/genai` SDK (`gemini-4-hydrogen`).
 
 ## Berücksichtigte Hersteller & Marken
 
