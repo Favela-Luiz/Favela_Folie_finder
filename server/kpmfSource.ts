@@ -547,6 +547,12 @@ export async function queryKpmfOfficialCatalog(
   const seriesPrefixMatch = qCompact.match(/^(?:kpmf)?(k\d{3})00$/i);
   const seriesPrefix = seriesPrefixMatch ? seriesPrefixMatch[1].toLowerCase() : null;
 
+  // Wenn eindeutig eine fremde Herstellernummer ohne "kpmf" gesucht wird (z. B. 970-937, 2080, SW900, HX20),
+  // erlaube nur exakte KPMF-Code-Treffer statt 3-stelliger Teilziffer-Zufallstreffer.
+  const looksLikeNonKpmfCode =
+    !qClean.includes('kpmf') &&
+    /^(?:970|975|751|651|951|2080|1080|sw900|hx20|hx30|ip\s?\d{4})/i.test(qCompact);
+
   const scored: Array<{ row: KpmfCatalogRow; score: number }> = [];
 
   for (const row of catalog.rows) {
@@ -560,11 +566,18 @@ export async function queryKpmfOfficialCatalog(
       if (titleLower.includes('vws iv')) score = 5;
       else if (row.constructionRaw?.toLowerCase() === 'cast') score = 3;
       else score = 1;
+    } else if (looksLikeNonKpmfCode) {
+      if (codeLower && (codeLower === qCompact || codeLower.replace(/^k/, '') === qCompact)) {
+        score += 100;
+      }
     } else {
       // Exakter Farbcode-Treffer (mit oder ohne führendes K)
       if (codeLower && (codeLower === qCompact || codeLower.replace(/^k/, '') === qCompact)) {
         score += 100;
-      } else if (codeLower && variants.some((v) => v.toLowerCase().replace(/[\s\-_]+/g, '') === codeLower)) {
+      } else if (
+        codeLower &&
+        variants.some((v) => v.toLowerCase().replace(/[\s\-_]+/g, '') === codeLower)
+      ) {
         score += 95;
       } else if (seriesPrefix && codeLower.startsWith(seriesPrefix)) {
         score += 65;
@@ -572,10 +585,17 @@ export async function queryKpmfOfficialCatalog(
         score += 55;
       }
 
-      // Token-Treffer (z. B. Farbnamen oder Teilnummern)
+      // Token-Treffer (z. B. Farbnamen oder KPMF-Codes; reine kurze Ziffern-Fragmente wie "970" oder "937" nicht als Teilstring werten)
       let tokenHits = 0;
       for (const tok of meaningfulTokens) {
         if (tok.length < 3) continue;
+        const isPureShortDigits = /^\d{1,4}$/.test(tok);
+        if (isPureShortDigits) {
+          if (codeLower === `k${tok}` || codeLower === tok) {
+            tokenHits += 2;
+          }
+          continue;
+        }
         if (codeLower && (codeLower === tok || codeLower.includes(tok))) {
           tokenHits += 2;
         } else if (titleLower.includes(tok)) {

@@ -1,5 +1,4 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import * as cheerio from 'cheerio';
 import { calculateDeltaE2000, classifySimilarityTier } from '../src/shared/colorMath.ts';
 import {
   buildSearchVariants,
@@ -9,10 +8,10 @@ import {
 } from '../src/shared/manufacturers.ts';
 import { parseRalQuery } from '../src/shared/ralData.ts';
 import { queryKpmfOfficialByRal, queryKpmfOfficialCatalog } from './kpmfSource.ts';
+import { queryAllFixedShops } from './shopAdapters.ts';
 import type {
   FilmProduct,
   FilmSourceReference,
-  FixedShopSource,
   MatchCategory,
   RalReferenceColor,
   ResearchSourceLog,
@@ -83,9 +82,6 @@ function mergeOfficialProducts(
   return merged;
 }
 
-const USER_AGENT_SHOP =
-  'Mozilla/5.0 (compatible; FavelaIndustries-FilmFinder/1.0; +https://favela-industries.local)';
-
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -113,295 +109,6 @@ function sanitizeHttpUrl(raw: unknown): string | null {
     return null;
   } catch {
     return null;
-  }
-}
-
-function isAllowedShopHost(urlStr: string): boolean {
-  try {
-    const parsed = new URL(urlStr);
-    if (parsed.protocol !== 'https:') return false;
-    return FIXED_SHOPS.some(
-      (s) => parsed.hostname === `www.${s.domain}` || parsed.hostname === s.domain
-    );
-  } catch {
-    return false;
-  }
-}
-
-interface DirectShopHit {
-  shopName: string;
-  shopDomain: string;
-  title: string;
-  url: string;
-  imageUrl: string | null;
-  snippet: string | null;
-}
-
-interface DirectShopOutcome {
-  log: ResearchSourceLog;
-  hits: DirectShopHit[];
-}
-
-async function fetchWithTimeout(
-  url: string,
-  timeoutMs: number
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': USER_AGENT_SHOP,
-        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'de-DE,de;q=0.9,en;q=0.7',
-      },
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function isDisallowedByRobots(robotsTxt: string, searchPath: string): boolean {
-  const lines = robotsTxt.split(/\r?\n/);
-  let inGlobalAgent = false;
-  for (const rawLine of lines) {
-    const line = rawLine.split('#')[0].trim();
-    if (!line) continue;
-    const lower = line.toLowerCase();
-    if (lower.startsWith('user-agent:')) {
-      const agent = lower.slice('user-agent:'.length).trim();
-      inGlobalAgent = agent === '*';
-    } else if (inGlobalAgent && lower.startsWith('disallow:')) {
-      const disallowed = line.slice('disallow:'.length).trim();
-      if (disallowed === '/' || (disallowed && searchPath.startsWith(disallowed))) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-async function querySingleShop(
-  shop: FixedShopSource,
-  query: string
-): Promise<DirectShopOutcome> {
-  const checkedAt = new Date().toISOString();
-  const searchUrl = shop.searchUrlTemplate.replace('{QUERY}', encodeURIComponent(query));
-  const robotsUrl = `${shop.baseUrl}robots.txt`;
-
-  if (!isAllowedShopHost(searchUrl) || !isAllowedShopHost(robotsUrl)) {
-    return {
-      log: {
-        id: shop.id,
-        name: shop.name,
-        url: shop.baseUrl,
-        kind: 'shop',
-        status: 'blockiert',
-        message: 'Ungültige Ziel-URL außerhalb der freigegebenen Shop-Domains.',
-        resultCount: 0,
-        checkedAt,
-      },
-      hits: [],
-    };
-  }
-
-  // 1. robots.txt prüfen
-  try {
-    const robotsRes = await fetchWithTimeout(robotsUrl, 2200);
-    if (robotsRes.ok) {
-      const robotsTxt = await robotsRes.text();
-      const searchPath = new URL(searchUrl).pathname;
-      if (isDisallowedByRobots(robotsTxt, searchPath)) {
-        return {
-          log: {
-            id: shop.id,
-            name: shop.name,
-            url: shop.baseUrl,
-            kind: 'shop',
-            status: 'blockiert',
-            message: 'robots.txt untersagt automatisierte Suchabfragen. Ausweichsuche über Suchschnittstelle.',
-            resultCount: 0,
-            checkedAt,
-          },
-          hits: [],
-        };
-      }
-    }
-  } catch {
-    // Falls robots.txt selbst nicht lädt, versuchen wir die Hauptabfrage mit eigenem Timeout
-  }
-
-  // 2. Öffentliche Shop-Suchseite abrufen
-  try {
-    const res = await fetchWithTimeout(searchUrl, 4000);
-    if (res.status === 403 || res.status === 429 || res.status === 401) {
-      return {
-        log: {
-          id: shop.id,
-          name: shop.name,
-          url: searchUrl,
-          kind: 'shop',
-          status: 'blockiert',
-          message: `Direktabfrage blockiert (HTTP ${res.status}). Nutzung der öffentlichen Suchschnittstelle.`,
-          resultCount: 0,
-          checkedAt,
-        },
-        hits: [],
-      };
-    }
-
-    if (!res.ok) {
-      return {
-        log: {
-          id: shop.id,
-          name: shop.name,
-          url: searchUrl,
-          kind: 'shop',
-          status: 'nicht_erreichbar',
-          message: `Shop-Antwort HTTP ${res.status}.`,
-          resultCount: 0,
-          checkedAt,
-        },
-        hits: [],
-      };
-    }
-
-    const html = await res.text();
-    const lowerHtml = html.toLowerCase();
-    if (
-      lowerHtml.includes('cf-browser-verification') ||
-      lowerHtml.includes('just a moment...') ||
-      lowerHtml.includes('captcha') ||
-      lowerHtml.includes('access denied')
-    ) {
-      return {
-        log: {
-          id: shop.id,
-          name: shop.name,
-          url: searchUrl,
-          kind: 'shop',
-          status: 'blockiert',
-          message: 'Bot-Schutz/Challenge aktiv – automatische Direktabfrage blockiert.',
-          resultCount: 0,
-          checkedAt,
-        },
-        hits: [],
-      };
-    }
-
-    const $ = cheerio.load(html);
-    const hits: DirectShopHit[] = [];
-    const seenUrls = new Set<string>();
-
-    const selectors = [
-      '.product-box',
-      '.product-item',
-      '.productbox',
-      '.card-product',
-      '.product-info',
-      '.search-result-item',
-      'article.product',
-      '.cms-listing-col',
-    ];
-
-    $(selectors.join(', ')).each((_, el) => {
-      if (hits.length >= 8) return;
-      const anchor = $(el).find('a[href]').first();
-      const rawHref = anchor.attr('href');
-      if (!rawHref) return;
-      let absUrl: string;
-      try {
-        absUrl = new URL(rawHref, shop.baseUrl).toString();
-      } catch {
-        return;
-      }
-      if (!isAllowedShopHost(absUrl) || seenUrls.has(absUrl)) return;
-
-      const title =
-        $(el).find('.product-name, .product-item-link, .title, h2, h3, h4').first().text().trim() ||
-        anchor.attr('title')?.trim() ||
-        anchor.text().trim();
-
-      if (!title || title.length < 4) return;
-      seenUrls.add(absUrl);
-
-      const rawImg =
-        $(el).find('img').first().attr('data-src') ||
-        $(el).find('img').first().attr('src') ||
-        null;
-      let absImg: string | null = null;
-      if (rawImg) {
-        try {
-          const parsedImg = new URL(rawImg, shop.baseUrl).toString();
-          if (parsedImg.startsWith('https://')) {
-            absImg = parsedImg;
-          }
-        } catch {
-          absImg = null;
-        }
-      }
-
-      const snippet = $(el).find('.product-description, .description, p').first().text().trim() || null;
-
-      hits.push({
-        shopName: shop.name,
-        shopDomain: shop.domain,
-        title: title.replace(/\s+/g, ' ').slice(0, 180),
-        url: absUrl,
-        imageUrl: absImg,
-        snippet: snippet ? snippet.replace(/\s+/g, ' ').slice(0, 260) : null,
-      });
-    });
-
-    if (hits.length === 0) {
-      return {
-        log: {
-          id: shop.id,
-          name: shop.name,
-          url: searchUrl,
-          kind: 'shop',
-          status: 'keine_treffer',
-          message: 'Shop erreichbar, aber keine direkt auslesbaren HTML-Treffer für diese Anfrage.',
-          resultCount: 0,
-          checkedAt,
-        },
-        hits: [],
-      };
-    }
-
-    return {
-      log: {
-        id: shop.id,
-        name: shop.name,
-        url: searchUrl,
-        kind: 'shop',
-        status: 'erfolgreich',
-        message: `${hits.length} Treffer direkt über die öffentliche Shop-Suche gefunden.`,
-        resultCount: hits.length,
-        checkedAt,
-      },
-      hits,
-    };
-  } catch (err) {
-    const isTimeout = err instanceof Error && err.name === 'AbortError';
-    return {
-      log: {
-        id: shop.id,
-        name: shop.name,
-        url: searchUrl,
-        kind: 'shop',
-        status: isTimeout ? 'zeitueberschreitung' : 'nicht_erreichbar',
-        message: isTimeout
-          ? 'Zeitüberschreitung bei der Direktabfrage.'
-          : 'Shop-Direktabfrage technisch nicht erreichbar.',
-        resultCount: 0,
-        checkedAt,
-      },
-      hits: [],
-    };
   }
 }
 
@@ -753,11 +460,9 @@ export async function performFilmSearch(rawQuery: string): Promise<SearchRespons
   const normalizedVariants = buildSearchVariants(query);
   const detectedHints = detectQueryHints(query);
 
-  // Parallele Direktabfrage der 4 festen Shops + offizieller KPMF-Produktkatalog (kpmf.com/products/)
+  // Parallele Direktabfrage der 4 festen Shops (echte Shop-Adapter) + offizieller KPMF-Produktkatalog
   const [shopResults, kpmfResult] = await Promise.all([
-    Promise.all(
-      FIXED_SHOPS.map((shop) => querySingleShop(shop, normalizedVariants[0] || query))
-    ),
+    queryAllFixedShops(query, normalizedVariants, checkedAt),
     queryKpmfOfficialCatalog(query, normalizedVariants, checkedAt),
   ]);
   const sourceLogs: ResearchSourceLog[] = [...shopResults.map((r) => r.log), kpmfResult.log];
@@ -863,21 +568,44 @@ ${JSON_SCHEMA_GUIDANCE}
       .map((item, idx) => sanitizeProduct(item, idx, groundingUrls, checkedAt))
       .filter((p): p is FilmProduct => p !== null);
 
-    // Ergänze Bild-URLs aus directHits falls passend
+    // Ergänze Bild-URLs, Hex-Vorschau und direkte Shop-Quellenlinks aus den Live-Shop-Funden
     for (const prod of webProducts) {
-      if (!prod.imageUrl) {
-        const hit = directHits.find(
-          (h) =>
-            h.imageUrl &&
-            (prod.colorCode ? h.title.toLowerCase().includes(prod.colorCode.toLowerCase()) : false)
+      const codeNorm = (prod.colorCode || '').toLowerCase().replace(/[\s\-_]+/g, '');
+      const matchingHits = directHits.filter((h) => {
+        const hay = `${h.title} ${h.colorCode || ''} ${h.colorName || ''}`.toLowerCase();
+        const hayCompact = hay.replace(/[\s\-_]+/g, '');
+        return (
+          (codeNorm.length >= 3 && hayCompact.includes(codeNorm)) ||
+          (prod.colorName && hay.includes(prod.colorName.toLowerCase()))
         );
-        if (hit?.imageUrl) {
+      });
+
+      for (const hit of matchingHits) {
+        if (!prod.imageUrl && hit.imageUrl) {
           prod.imageUrl = hit.imageUrl;
+        }
+        if (!prod.previewHex && hit.previewHex) {
+          prod.previewHex = hit.previewHex;
+          prod.previewHexTrust = 'Händlerinformation';
+        }
+        if (!prod.sources.some((s) => s.url === hit.url)) {
+          prod.sources.push({
+            sourceName: hit.shopName,
+            sourceType: 'Händler',
+            url: hit.url,
+            trustLevel: 'Händlerinformation',
+            checkedAt,
+            note: hit.sku ? `Shop-Art.-Nr. ${hit.sku}` : undefined,
+          });
         }
       }
     }
 
     const products = mergeOfficialProducts(kpmfResult.products, webProducts);
+    const totalLinkedSources = new Set([
+      ...groundingUrls.map((g) => g.url),
+      ...webProducts.flatMap((p) => p.sources.map((s) => s.url)),
+    ]).size;
 
     sourceLogs.push({
       id: 'gemini-grounding',
@@ -887,7 +615,9 @@ ${JSON_SCHEMA_GUIDANCE}
       status: webProducts.length > 0 ? 'suchschnittstelle' : 'keine_treffer',
       message:
         webProducts.length > 0
-          ? `${webProducts.length} Produkte über ${groundingUrls.length} verifizierte Webquellen recherchiert.`
+          ? groundingUrls.length > 0
+            ? `${webProducts.length} Produkte über ${groundingUrls.length} Web-Grounding-Quellen und ${directHits.length} direkte Shop-Treffer zusammengeführt.`
+            : `${webProducts.length} Produkte anhand von ${directHits.length} direkten Shop-Funden und ${totalLinkedSources} verknüpften Produktquellen strukturiert.`
           : 'Suchschnittstelle abgefragt, keine zusätzlichen Folientreffer in den Webquellen.',
       resultCount: webProducts.length,
       checkedAt,
@@ -944,12 +674,9 @@ export async function performRalSearch(rawRalQuery: string): Promise<SearchRespo
   const query = rawRalQuery.trim();
   const ralRef: RalReferenceColor | null = parseRalQuery(query);
 
+  const ralVariants = ralRef ? [ralRef.code, ralRef.numericCode, ralRef.nameDe, ralRef.nameEn] : [query];
   const [shopResults, kpmfRalResult] = await Promise.all([
-    Promise.all(
-      FIXED_SHOPS.map((shop) =>
-        querySingleShop(shop, ralRef ? ralRef.code : query)
-      )
-    ),
+    queryAllFixedShops(ralRef ? ralRef.code : query, ralVariants, checkedAt),
     queryKpmfOfficialByRal(ralRef, query, checkedAt),
   ]);
   const sourceLogs: ResearchSourceLog[] = [...shopResults.map((r) => r.log), kpmfRalResult.log];
@@ -1074,13 +801,23 @@ ${JSON_SCHEMA_GUIDANCE}
       return 0;
     });
 
+    const ralLinkedSources = new Set([
+      ...groundingUrls.map((g) => g.url),
+      ...products.flatMap((p) => p.sources.map((s) => s.url)),
+    ]).size;
+
     sourceLogs.push({
       id: 'gemini-ral-grounding',
       name: 'Öffentliche Suchschnittstelle (RAL-Farbvergleich über Hersteller & Shops)',
       url: 'https://www.google.com',
       kind: 'suchdienst',
       status: products.length > 0 ? 'suchschnittstelle' : 'keine_treffer',
-      message: `${products.length} mögliche Folien-Entsprechungen über ${groundingUrls.length} Webquellen ermittelt.`,
+      message:
+        products.length > 0
+          ? groundingUrls.length > 0
+            ? `${products.length} mögliche Folien-Entsprechungen über ${groundingUrls.length} Web-Grounding-Quellen ermittelt.`
+            : `${products.length} mögliche Folien-Entsprechungen mit ${ralLinkedSources} verknüpften Produktquellen ermittelt.`
+          : 'Suchschnittstelle abgefragt, keine passenden RAL-Entsprechungen gefunden.',
       resultCount: products.length,
       checkedAt,
     });
@@ -1215,6 +952,11 @@ ${JSON_SCHEMA_GUIDANCE}
       .map((item, idx) => sanitizeProduct(item, idx, groundingUrls, checkedAt))
       .filter((p): p is FilmProduct => p !== null);
 
+    const matchLinkedSources = new Set([
+      ...groundingUrls.map((g) => g.url),
+      ...products.flatMap((p) => p.sources.map((s) => s.url)),
+    ]).size;
+
     return {
       query: queryLabel,
       normalizedVariants: [queryLabel],
@@ -1227,7 +969,12 @@ ${JSON_SCHEMA_GUIDANCE}
           url: 'https://www.google.com',
           kind: 'suchdienst',
           status: products.length > 0 ? 'suchschnittstelle' : 'keine_treffer',
-          message: `${products.length} herstellerübergreifende Vergleichsfolien über ${groundingUrls.length} Webquellen ermittelt.`,
+          message:
+            products.length > 0
+              ? groundingUrls.length > 0
+                ? `${products.length} herstellerübergreifende Vergleichsfolien über ${groundingUrls.length} Web-Grounding-Quellen ermittelt.`
+                : `${products.length} herstellerübergreifende Vergleichsfolien mit ${matchLinkedSources} verknüpften Produktquellen ermittelt.`
+              : 'Suchschnittstelle abgefragt, keine passenden Alternativfolien gefunden.',
           resultCount: products.length,
           checkedAt,
         },
